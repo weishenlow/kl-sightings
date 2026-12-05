@@ -12,3 +12,5 @@ services:
         value: production
       - key: ADMIN_PHONES
         sync: false   # Render will ask you for this: your own phone number, e.g. 0123456789
+      - key: STAFF_PASSWORD
+        generateValue: true   # Render makes a random password. Find it under Environment in the Render dashboard.

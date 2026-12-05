@@ -7,6 +7,7 @@ const path = require('node:path');
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '..', 'data');
 fs.mkdirSync(path.join(DATA_DIR, 'originals'), { recursive: true });
 fs.mkdirSync(path.join(DATA_DIR, 'blurred'), { recursive: true });
+fs.mkdirSync(path.join(DATA_DIR, 'tmp'), { recursive: true });
 
 const db = new DatabaseSync(path.join(DATA_DIR, 'sightings.db'));
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
@@ -84,4 +85,20 @@ CREATE TABLE IF NOT EXISTS access_log (
 );
 `);
 
-module.exports = { db, DATA_DIR };
+// ---------- upgrades for databases made by older versions ----------
+const hasColumn = (table, col) => db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+// Posts get a random, unguessable id for links, so nobody can walk through /p/1, /p/2, ...
+// and see every sighting without searching.
+if (!hasColumn('posts', 'public_id')) db.exec('ALTER TABLE posts ADD COLUMN public_id TEXT');
+for (const row of db.prepare('SELECT id FROM posts WHERE public_id IS NULL').all()) {
+  db.prepare('UPDATE posts SET public_id = ? WHERE id = ?').run(newPublicId(), row.id);
+}
+db.exec('CREATE UNIQUE INDEX IF NOT EXISTS posts_public_id ON posts(public_id)');
+// Sessions: `elevated` = moderator/police powers switched on for this login.
+if (!hasColumn('sessions', 'elevated')) db.exec('ALTER TABLE sessions ADD COLUMN elevated INTEGER NOT NULL DEFAULT 0');
+
+function newPublicId() {
+  return require('node:crypto').randomBytes(12).toString('base64url');
+}
+
+module.exports = { db, DATA_DIR, newPublicId };

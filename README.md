@@ -33,15 +33,19 @@ People who lost something **search** for it. There is no public feed.
 Logging in: type any Malaysian mobile number. Because no SMS service is connected yet, the 6-digit
 code is **shown on the screen** ("test mode").
 
-To make yourself the moderator, start it with your number:
-`ADMIN_PHONES=0123456789 npm start` (Windows PowerShell: `$env:ADMIN_PHONES="0123456789"; npm start`).
+To make yourself the moderator, start it with your number and a staff password:
+`ADMIN_PHONES=0123456789 STAFF_PASSWORD=pick-a-long-password npm start`
+(Windows PowerShell: `$env:ADMIN_PHONES="0123456789"; $env:STAFF_PASSWORD="pick-a-long-password"; npm start`).
+Because anyone can log in as any number in test mode, moderator and police powers only switch on
+when you also type the staff password (under "Moderator or police?" on the code screen).
 The moderator sees a **Review** link for reported posts and can give police officers access.
 
 ## Put it online (free) with Render
 
 1. Sign in at https://render.com with your GitHub account.
 2. Click **New → Blueprint**, pick the `kl-sightings` repo, and click **Apply**.
-3. When asked for `ADMIN_PHONES`, enter your own phone number.
+3. When asked for `ADMIN_PHONES`, enter your own phone number. Render also makes a random
+   `STAFF_PASSWORD`; find it under **Environment** and type it when you log in as moderator.
 4. After a few minutes you get a link like `https://kl-sightings.onrender.com`.
 
 **Important about the free plan:** it has no permanent storage. Posts and uploads are wiped
@@ -58,6 +62,8 @@ mounted at `/var/data`, then set the setting `DATA_DIR=/var/data`.
 | `ADMIN_PHONES` | Comma-separated phone numbers that become moderators | none |
 | `DAILY_POST_LIMIT` | Posts per person per day | `3` |
 | `SMS_PROVIDER` | Set this once real SMS sending is added (turns off on-screen codes) | not set = test mode |
+| `STAFF_PASSWORD` | In test mode, moderators and police must also type this when logging in (at least 8 characters). Not set = nobody gets moderator/police powers in test mode. | not set |
+| `OTP_IP_LIMIT` | Login codes one internet address can request per 15 minutes | `10` |
 
 ## Before real users (to-do list)
 
@@ -72,6 +78,14 @@ mounted at `/var/data`, then set the setting `DATA_DIR=/var/data`.
   Agree a proper process with PDRM before going public.
 - **Legal**: privacy policy and terms under Malaysia's PDPA, plus a takedown process.
 - Moderation queue alerts, appeal flow, and a Bahasa Melayu translation.
+
+## Security notes
+
+- Posts have random links (like `/p/H1zlJGXPOiRhIfjP`), so nobody can see posts by counting `/p/1`, `/p/2`...
+- Forms posted from other websites are blocked, and pages only run scripts from this site.
+- Uploads are checked by their content (not their name), saved to disk under random names, and
+  the public blurred copy has any EXIF/GPS removed on the server too.
+- Login sessions end after 30 days.
 
 ## For developers
 
