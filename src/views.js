@@ -35,6 +35,8 @@ function layout({ title, user, body, flash }) {
   <a class="call" href="tel:999">Call 999</a>
   <span class="small">Don't post first. Call first.</span>
 </div>
+${process.env.SMS_PROVIDER ? '' : `<div class="testmode">Test version: logins are not checked by SMS yet, so anyone can sign in as any number.
+  Please don't upload anything private or real evidence yet.</div>`}
 <header><a class="brand" href="/">KL Sightings</a><nav>${nav}</nav></header>
 <main>
 ${flash ? `<p class="flash">${esc(flash)}</p>` : ''}
@@ -79,7 +81,7 @@ ${user ? '' : '<p class="center"><a href="/login">Log in with your phone</a> to 
 ` });
 }
 
-function login({ user, phone, step, devCode, error }) {
+function login({ user, phone, step, devCode, error, askStaffPassword }) {
   const body = step === 'code'
     ? `<form class="card narrow" method="post" action="/login/verify">
         <h1>Enter your code</h1>
@@ -87,6 +89,9 @@ function login({ user, phone, step, devCode, error }) {
         ${devCode ? `<p class="dev">Test mode, no SMS is sent. Your code is <strong>${esc(devCode)}</strong></p>` : ''}
         <input type="hidden" name="phone" value="${esc(phone)}">
         <label>Code<input name="code" inputmode="numeric" pattern="[0-9]{6}" required autofocus></label>
+        ${askStaffPassword ? `<details class="small"><summary>Moderator or police?</summary>
+          <label>Staff password (everyone else: leave empty)<input name="staff_password" type="password" autocomplete="current-password"></label>
+        </details>` : ''}
         ${error ? `<p class="error">${esc(error)}</p>` : ''}
         <button>Verify</button>
       </form>`
@@ -136,8 +141,8 @@ ${error ? `<p class="error">${esc(error)}</p>` : ''}
 }
 
 function postCard(p) {
-  return `<a class="result" href="/p/${p.id}">
-    <img src="/media/${p.id}/blurred" alt="Blurred ${esc(CATEGORIES[p.category] || p.category)} sighting" loading="lazy">
+  return `<a class="result" href="/p/${p.public_id}">
+    <img src="/media/${p.public_id}/blurred" alt="Blurred ${esc(CATEGORIES[p.category] || p.category)} sighting" loading="lazy">
     <div><strong>${esc(CATEGORIES[p.category] || p.category)}</strong>${p.plate ? ` · <span class="plate">${esc(p.plate)}</span>` : ''}
     <br>${esc(p.area)}${p.spot ? `, ${esc(p.spot)}` : ''}<br><span class="small">${fmtTime(p.occurred_at)}${p.media_type === 'video' ? ' · video' : ''}</span></div>
   </a>`;
@@ -166,7 +171,7 @@ ${urgent ? '<p class="warn"><strong>If this is happening now, call 999.</strong>
 <h1>${esc(cat)} sighting${post.plate ? ` · <span class="plate">${esc(post.plate)}</span>` : ''}</h1>
 <p>${esc(post.area)}${post.spot ? `, ${esc(post.spot)}` : ''} · ${fmtTime(post.occurred_at)}</p>
 <figure>
-  <img class="media" src="/media/${post.id}/blurred" alt="Blurred sighting photo">
+  <img class="media" src="/media/${post.public_id}/blurred" alt="Blurred sighting photo">
   <figcaption class="small">${post.media_type === 'video'
     ? 'Video: only a blurred still is shown here. The full video is kept for the witness and police.'
     : 'Faces blurred automatically.'}</figcaption>
@@ -182,20 +187,20 @@ ${canSeeOriginal ? `<section class="card">
     <li>SHA-256 fingerprint: <code>${esc(post.original_sha256)}</code></li>
     <li>Uploaded: ${fmtTime(post.created_at.replace(' ', 'T') + 'Z')}</li>
   </ul>
-  <a class="button" href="/media/${post.id}/original">Download original</a>
+  <a class="button" href="/media/${post.public_id}/original">Download original</a>
 </section>` : ''}
 
 ${isOwner ? `<section class="card"><h2>Messages about this sighting</h2>
   ${conversations.length ? `<ul>${conversations.map((c) => `<li><a href="/c/${c.id}">Conversation #${c.id}</a> (${c.n} messages)</li>`).join('')}</ul>` : '<p class="small">No one has messaged you yet.</p>'}
-  <form method="post" action="/p/${post.id}/delete"><button class="secondary">Delete this sighting</button></form>
+  <form method="post" action="/p/${post.public_id}/delete"><button class="secondary">Delete this sighting</button></form>
 </section>` : `<div class="grid2">
-  <form class="card" method="post" action="/p/${post.id}/message">
+  <form class="card" method="post" action="/p/${post.public_id}/message">
     <h2>Message the witness</h2>
     <p class="small">They stay anonymous, and so do you. Be polite, and don't share your address or bank details.</p>
     <textarea name="body" required maxlength="2000" rows="3" placeholder="Hi, I think this is my car. Did you see which way it went?"></textarea>
     <button>Send</button>
   </form>
-  <form class="card" method="post" action="/p/${post.id}/report">
+  <form class="card" method="post" action="/p/${post.public_id}/report">
     <h2>Report this post</h2>
     <p class="small">It will be hidden until a moderator reviews it.</p>
     <select name="reason" required>
@@ -226,7 +231,7 @@ ${convos.length === 0 ? '<p>No messages yet.</p>' : `<ul class="list">${convos.m
 function conversation({ user, convo, messages }) {
   const label = (m) => (m.sender_id === user.id ? 'You' : (m.sender_id === convo.seeker_id ? 'Searcher' : 'Witness'));
   return layout({ title: 'Conversation', user, body: `
-<p><a href="/inbox">&larr; All messages</a> · <a href="/p/${convo.post_id}">View sighting</a></p>
+<p><a href="/inbox">&larr; All messages</a> · <a href="/p/${convo.post_public_id}">View sighting</a></p>
 <h1>Conversation</h1>
 <p class="small">Names and phone numbers are hidden on both sides. Never send money to anyone you meet here.</p>
 <div class="thread">${messages.map((m) => `<div class="msg ${m.sender_id === user.id ? 'me' : ''}">
@@ -249,8 +254,8 @@ function admin({ user, reports }) {
   return layout({ title: 'Review reports', user, body: `
 <h1>Reported sightings</h1>
 ${reports.length === 0 ? '<p>Nothing to review.</p>' : reports.map((r) => `<div class="card">
-  <p><a href="/p/${r.post_id}">Sighting #${r.post_id}</a> (${esc(r.status)}) · ${r.n} report(s): ${esc(r.reasons)}</p>
-  <form method="post" action="/admin/${r.post_id}" class="inline">
+  <p><a href="/p/${r.public_id}">Sighting #${esc(r.public_id)}</a> (${esc(r.status)}) · ${r.n} report(s): ${esc(r.reasons)}</p>
+  <form method="post" action="/admin/${r.public_id}" class="inline">
     <button name="decision" value="restore">Restore (it's fine)</button>
     <button name="decision" value="remove" class="secondary">Remove</button>
   </form>

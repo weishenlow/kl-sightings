@@ -58,3 +58,4 @@ code { word-break: break-all; font-size: .8rem; }
 .emergency .small { color: #fff; opacity: .9; }
 .media { max-height: 70vh; width: auto; margin: 0 auto; }
 #canvas { max-height: 70vh; width: auto; }
+.testmode { background: #fff3cd; color: #5c4400; padding: .5rem 1rem; font-size: .9rem; text-align: center; }

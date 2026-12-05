@@ -6,7 +6,7 @@ const exifr = require('exifr');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const { db, DATA_DIR } = require('./db');
+const { db, DATA_DIR, newPublicId } = require('./db');
 const C = require('./constants');
 const V = require('./views');
 
@@ -15,21 +15,49 @@ const PROD = process.env.NODE_ENV === 'production';
 // Until a real SMS provider is plugged in (see README), the login code is shown on screen.
 const SMS_TEST_MODE = !process.env.SMS_PROVIDER;
 const ADMIN_PHONES = new Set((process.env.ADMIN_PHONES || '').split(',').map(C.normalisePhone).filter(Boolean));
+// In SMS test mode anyone can log in as any number (the code is on screen), including the
+// moderator's. So moderator and police powers also need this password while in test mode.
+// If it is not set, nobody gets moderator/police powers until real SMS is switched on.
+const STAFF_PASSWORD = process.env.STAFF_PASSWORD || '';
+const SESSION_DAYS = 30;
+const OTP_IP_LIMIT = Number(process.env.OTP_IP_LIMIT || 10); // login codes per internet address per 15 minutes
 
 app.set('trust proxy', 1);
 app.use(express.urlencoded({ extended: false, limit: '20kb' }));
 app.use(cookieParser());
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('Referrer-Policy', 'same-origin');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // Only run scripts, images and styles from this site ('wasm-unsafe-eval' is for the face detector).
+  res.set('Content-Security-Policy', [
+    "default-src 'self'", "script-src 'self' 'wasm-unsafe-eval'", "style-src 'self'",
+    "img-src 'self' data: blob:", "media-src 'self' blob:", "worker-src 'self' blob:", "connect-src 'self'",
+    "object-src 'none'", "base-uri 'none'", "form-action 'self'", "frame-ancestors 'none'",
+  ].join('; '));
+  if (PROD) res.set('Strict-Transport-Security', 'max-age=31536000');
+  next();
+});
+// Block forms sent from other websites (cross-site request forgery).
+app.use((req, res, next) => {
+  if (req.method === 'GET' || req.method === 'HEAD') return next();
+  const site = req.get('sec-fetch-site');
+  const origin = req.get('origin');
+  let sameOrigin = true;
+  if (origin) {
+    try { sameOrigin = new URL(origin).host === req.get('host'); } catch { sameOrigin = false; }
+  }
+  if ((site && site !== 'same-origin' && site !== 'none') || !sameOrigin) {
+    return res.status(403).type('text').send('Blocked: this form was sent from another website.');
+  }
+  next();
+});
 app.use(express.static(path.join(__dirname, '..', 'public')));
 // Face detection + EXIF reader for the browser, served from our own server (no third-party CDN).
 const modDir = (p) => path.dirname(require.resolve(p));
 app.use('/vendor/mediapipe', express.static(modDir('@mediapipe/tasks-vision'), { maxAge: '7d' }));
 app.use('/vendor/exifr', express.static(path.join(modDir('exifr/package.json'), 'dist'), { maxAge: '7d' }));
-app.use((req, res, next) => {
-  res.set('X-Content-Type-Options', 'nosniff');
-  res.set('Referrer-Policy', 'same-origin');
-  res.set('X-Frame-Options', 'DENY');
-  next();
-});
 
 // ---------- helpers ----------
 const one = (sql, ...a) => db.prepare(sql).get(...a);
@@ -38,6 +66,11 @@ const run = (sql, ...a) => db.prepare(sql).run(...a);
 
 // Simple in-memory limiter: max `n` hits per `ms` per key.
 const hits = new Map();
+// Forget old entries every 10 minutes so the list cannot grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, list] of hits) if (!list.length || now - list[list.length - 1] > 86400e3) hits.delete(k);
+}, 10 * 60e3).unref();
 function limited(key, n, ms) {
   const now = Date.now();
   const list = (hits.get(key) || []).filter((t) => now - t < ms);
@@ -48,9 +81,17 @@ function limited(key, n, ms) {
 
 app.use((req, res, next) => {
   const token = req.cookies.sid;
-  req.user = token ? one('SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?', token) : null;
+  const row = typeof token === 'string' && token.length === 64
+    ? one(`SELECT u.*, s.elevated AS _elevated FROM sessions s JOIN users u ON u.id = s.user_id
+           WHERE s.token = ? AND s.created_at > datetime('now', ?)`, token, `-${SESSION_DAYS} days`)
+    : null;
+  if (row && SMS_TEST_MODE && !row._elevated && row.role !== 'user') row.role = 'user';
+  req.user = row || null;
   next();
 });
+
+// Only allow redirects to a page on this site (not "//evil.com" or "/\\evil.com").
+const safeNext = (n) => (typeof n === 'string' && /^\/(?![/\\])/.test(n) && !/[\r\n]/.test(n) ? n : '/');
 
 const render = (res, html, status = 200) => res.status(status).type('html').send(html);
 const notFound = (req, res) => render(res, V.message({ user: req.user, title: 'Not found', text: 'That page does not exist or is no longer available.' }), 404);
@@ -74,14 +115,14 @@ function canView(user, post) {
 app.get('/', (req, res) => render(res, V.home({ user: req.user, today: klToday(), weekAgo: klToday(7) })));
 
 app.get('/login', (req, res) => {
-  if (req.query.next) res.cookie('next', String(req.query.next).startsWith('/') ? req.query.next : '/', { httpOnly: true, sameSite: 'lax' });
+  if (req.query.next) res.cookie('next', safeNext(req.query.next), { httpOnly: true, sameSite: 'lax', secure: PROD });
   render(res, V.login({ user: req.user }));
 });
 
 app.post('/login', (req, res) => {
   const phone = C.normalisePhone(req.body.phone);
   if (!phone) return render(res, V.login({ phone: req.body.phone, error: 'Please enter a Malaysian mobile number, like 012-345 6789.' }), 400);
-  if (limited('otp:' + phone, 3, 15 * 60e3) || limited('otpip:' + req.ip, 10, 15 * 60e3)) {
+  if (limited('otp:' + phone, 3, 15 * 60e3) || limited('otpip:' + req.ip, OTP_IP_LIMIT, 15 * 60e3)) {
     return render(res, V.login({ phone, error: 'Too many codes requested. Please wait 15 minutes.' }), 429);
   }
   const code = String(crypto.randomInt(0, 1e6)).padStart(6, '0');
@@ -91,16 +132,17 @@ app.post('/login', (req, res) => {
   if (!SMS_TEST_MODE) {
     // TODO: send `code` by SMS here (e.g. Twilio Verify). See README.
   }
-  render(res, V.login({ phone, step: 'code', devCode: SMS_TEST_MODE ? code : null }));
+  render(res, V.login({ phone, step: 'code', devCode: SMS_TEST_MODE ? code : null, askStaffPassword: SMS_TEST_MODE }));
 });
 
 app.post('/login/verify', (req, res) => {
   const phone = C.normalisePhone(req.body.phone);
   const row = phone && one('SELECT * FROM otp_codes WHERE phone = ?', phone);
-  const fail = (msg) => render(res, V.login({ phone, step: 'code', error: msg }), 400);
+  const fail = (msg) => render(res, V.login({ phone, step: 'code', error: msg, askStaffPassword: SMS_TEST_MODE }), 400);
   if (!row || row.expires_at < Date.now()) return fail('That code has expired. Go back and request a new one.');
   if (row.attempts >= 5) return fail('Too many wrong tries. Go back and request a new code.');
-  if (!crypto.timingSafeEqual(Buffer.from(row.code), Buffer.from(String(req.body.code || '').padEnd(6).slice(0, 6)))) {
+  const given = String(req.body.code || '').replace(/\D/g, '').padEnd(6, 'x').slice(0, 6);
+  if (!crypto.timingSafeEqual(Buffer.from(row.code), Buffer.from(given))) {
     run('UPDATE otp_codes SET attempts = attempts + 1 WHERE phone = ?', phone);
     return fail('Wrong code. Please try again.');
   }
@@ -112,10 +154,18 @@ app.post('/login/verify', (req, res) => {
   } else if (ADMIN_PHONES.has(phone) && user.role !== 'admin') {
     run("UPDATE users SET role = 'admin' WHERE id = ?", user.id);
   }
+  // Staff powers: always with real SMS; in test mode only with the staff password.
+  const pw = String(req.body.staff_password || '');
+  const elevated = !SMS_TEST_MODE || (STAFF_PASSWORD.length >= 8 && pw.length === STAFF_PASSWORD.length
+    && crypto.timingSafeEqual(Buffer.from(pw), Buffer.from(STAFF_PASSWORD)));
+  if (SMS_TEST_MODE && pw && !elevated && limited('staffpw:' + req.ip, 5, 60 * 60e3)) {
+    return fail('Too many wrong staff passwords. Please wait an hour.');
+  }
+  run("DELETE FROM sessions WHERE created_at < datetime('now', ?)", `-${SESSION_DAYS} days`);
   const token = crypto.randomBytes(32).toString('hex');
-  run('INSERT INTO sessions (token, user_id) VALUES (?, ?)', token, user.id);
-  res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', secure: PROD, maxAge: 30 * 86400e3 });
-  const next = req.cookies.next && req.cookies.next.startsWith('/') && !req.cookies.next.startsWith('//') ? req.cookies.next : '/';
+  run('INSERT INTO sessions (token, user_id, elevated) VALUES (?, ?, ?)', token, user.id, elevated ? 1 : 0);
+  res.cookie('sid', token, { httpOnly: true, sameSite: 'lax', secure: PROD, maxAge: SESSION_DAYS * 86400e3 });
+  const next = safeNext(req.cookies.next);
   res.clearCookie('next');
   res.redirect(next);
 });
@@ -128,7 +178,7 @@ app.post('/logout', (req, res) => {
 
 // ---------- search (the only way to see posts) ----------
 app.get('/search', requireLogin, (req, res) => {
-  if (limited('search:' + req.user.id, 30, 60 * 60e3)) {
+  if (limited('search:' + req.user.id, 30, 60 * 60e3) || limited('searchip:' + req.ip, 120, 60 * 60e3)) {
     return render(res, V.searchResults({ user: req.user, posts: [], summary: 'your search', error: 'Too many searches this hour. Please try again later.' }), 429);
   }
   const fail = (summary, error) => render(res, V.searchResults({ user: req.user, posts: [], summary, error }), 400);
@@ -151,10 +201,81 @@ app.get('/search', requireLogin, (req, res) => {
 });
 
 // ---------- posting ----------
+// Uploads go to a temporary folder on disk (not memory), so a few big videos at once
+// cannot crash the server. Files get random names; the user's file name is never used as a path.
+const TMP_DIR = path.join(DATA_DIR, 'tmp');
 const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 100 * 1024 * 1024, files: 2, fields: 20 },
+  storage: multer.diskStorage({
+    destination: TMP_DIR,
+    filename: (req, file, cb) => cb(null, crypto.randomBytes(16).toString('hex')),
+  }),
+  limits: { fileSize: 100 * 1024 * 1024, files: 2, fields: 20, fieldSize: 4096 },
 });
+// Clean up any temp files left over from a crash.
+for (const f of fs.readdirSync(TMP_DIR)) fs.rmSync(path.join(TMP_DIR, f), { force: true });
+
+// The kinds of file we accept, checked by looking at the file's first bytes (not just its name).
+const ALLOWED = {
+  'image/jpeg': { ext: '.jpg', kind: 'image', ok: (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff },
+  'image/png': { ext: '.png', kind: 'image', ok: (b) => b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) },
+  'image/webp': { ext: '.webp', kind: 'image', ok: (b) => b.subarray(0, 4).toString('latin1') === 'RIFF' && b.subarray(8, 12).toString('latin1') === 'WEBP' },
+  'image/heic': { ext: '.heic', kind: 'image', ok: (b) => b.subarray(4, 8).toString('latin1') === 'ftyp' },
+  'image/heif': { ext: '.heif', kind: 'image', ok: (b) => b.subarray(4, 8).toString('latin1') === 'ftyp' },
+  'video/mp4': { ext: '.mp4', kind: 'video', ok: (b) => b.subarray(4, 8).toString('latin1') === 'ftyp' },
+  'video/quicktime': { ext: '.mov', kind: 'video', ok: (b) => ['ftyp', 'wide', 'mdat', 'moov', 'free'].includes(b.subarray(4, 8).toString('latin1')) },
+  'video/webm': { ext: '.webm', kind: 'video', ok: (b) => b.readUInt32BE(0) === 0x1a45dfa3 },
+};
+// Work out the real type from the file's content.
+function sniffType(buf, claimed) {
+  if (buf.length < 12) return null;
+  if (ALLOWED[claimed]?.ok(buf)) return claimed;
+  return Object.keys(ALLOWED).find((t) => ALLOWED[t].kind === 'image' && !t.startsWith('image/hei') && ALLOWED[t].ok(buf)) || null;
+}
+
+// Remove hidden data (EXIF, GPS, comments) from the public blurred copy, in case a
+// modified browser sends one that still has it. Returns null if the file is not a valid JPEG/PNG.
+function stripMetadata(buf) {
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    const out = [buf.subarray(0, 2)];
+    let i = 2;
+    while (i + 4 <= buf.length) {
+      if (buf[i] !== 0xff) return null;
+      const marker = buf[i + 1];
+      if (marker === 0xda) { out.push(buf.subarray(i)); return Buffer.concat(out); } // image data starts
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2 || i + 2 + len > buf.length) return null;
+      const isMeta = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe; // APP1-15 (EXIF, XMP...) and comments
+      if (!isMeta) out.push(buf.subarray(i, i + 2 + len));
+      i += 2 + len;
+    }
+    return null;
+  }
+  if (buf.length > 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    const out = [buf.subarray(0, 8)];
+    let i = 8;
+    while (i + 12 <= buf.length) {
+      const len = buf.readUInt32BE(i);
+      const type = buf.subarray(i + 4, i + 8).toString('latin1');
+      if (i + 12 + len > buf.length) return null;
+      if (!['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME'].includes(type)) out.push(buf.subarray(i, i + 12 + len));
+      i += 12 + len;
+      if (type === 'IEND') return Buffer.concat(out);
+    }
+    return null;
+  }
+  return null;
+}
+
+function readHead(file, n = 64) {
+  const fd = fs.openSync(file, 'r');
+  try { const b = Buffer.alloc(n); const got = fs.readSync(fd, b, 0, n, 0); return b.subarray(0, got); } finally { fs.closeSync(fd); }
+}
+function sha256File(file) {
+  return new Promise((ok, bad) => {
+    const h = crypto.createHash('sha256');
+    fs.createReadStream(file).on('data', (d) => h.update(d)).on('end', () => ok(h.digest('hex'))).on('error', bad);
+  });
+}
 
 const postsToday = (userId) => one("SELECT COUNT(*) AS n FROM posts WHERE user_id = ? AND created_at > datetime('now', '-1 day')", userId).n;
 
@@ -164,9 +285,21 @@ app.get('/new', requireLogin, (req, res) => {
   render(res, V.newPost({ user: req.user, remaining }));
 });
 
-const isJpegOrPng = (b) => b && b.length > 8 && ((b[0] === 0xff && b[1] === 0xd8) || b.slice(1, 4).toString() === 'PNG');
+const cleanupUploads = (req) => {
+  for (const list of Object.values(req.files || {})) for (const f of list) fs.rmSync(f.path, { force: true });
+};
 
-app.post('/new', requireLogin, upload.fields([{ name: 'original', maxCount: 1 }, { name: 'blurred', maxCount: 1 }]), async (req, res) => {
+app.post('/new', requireLogin, upload.fields([{ name: 'original', maxCount: 1 }, { name: 'blurred', maxCount: 1 }]), async (req, res, next) => {
+  try {
+    await handleNewPost(req, res);
+  } catch (err) {
+    next(err);
+  } finally {
+    cleanupUploads(req);
+  }
+});
+
+async function handleNewPost(req, res) {
   const user = req.user;
   const remaining = Math.max(0, C.DAILY_POST_LIMIT - postsToday(user.id));
   const fail = (error) => render(res, V.newPost({ user, remaining, error }), 400);
@@ -175,9 +308,11 @@ app.post('/new', requireLogin, upload.fields([{ name: 'original', maxCount: 1 },
   const original = req.files?.original?.[0];
   const blurred = req.files?.blurred?.[0];
   if (!original) return fail('Please choose a photo or video.');
-  const mediaType = original.mimetype.startsWith('image/') ? 'image' : original.mimetype.startsWith('video/') ? 'video' : null;
-  if (!mediaType) return fail('Only photos and videos can be uploaded.');
-  if (!blurred || !isJpegOrPng(blurred.buffer) || blurred.size > 10 * 1024 * 1024) {
+  const mime = sniffType(readHead(original.path), original.mimetype);
+  if (!mime) return fail('Only photos (JPG, PNG, WEBP, HEIC) and videos (MP4, MOV, WEBM) can be uploaded.');
+  const mediaType = ALLOWED[mime].kind;
+  const blurredBytes = blurred && blurred.size <= 10 * 1024 * 1024 ? stripMetadata(fs.readFileSync(blurred.path)) : null;
+  if (!blurredBytes) {
     return fail('The face-blur step did not finish. Please wait for the preview to appear, then post again.');
   }
 
@@ -193,29 +328,32 @@ app.post('/new', requireLogin, upload.fields([{ name: 'original', maxCount: 1 },
   let exifTime = null; let lat = null; let lng = null;
   if (mediaType === 'image') {
     try {
-      const ex = await exifr.parse(original.buffer, { gps: true, tiff: true, exif: true });
+      const ex = await exifr.parse(original.path, { gps: true, tiff: true, exif: true });
       const t = ex?.DateTimeOriginal || ex?.CreateDate;
       if (t instanceof Date && !isNaN(t)) exifTime = t.toISOString().slice(0, 19).replace('T', ' ');
       if (Number.isFinite(ex?.latitude) && Number.isFinite(ex?.longitude)) { lat = ex.latitude; lng = ex.longitude; }
     } catch { /* no EXIF: fine */ }
   }
 
-  const sha256 = crypto.createHash('sha256').update(original.buffer).digest('hex');
-  const result = run(`INSERT INTO posts (user_id, category, plate, area, spot, occurred_at, description, media_type,
+  const sha256 = await sha256File(original.path);
+  const publicId = newPublicId();
+  const result = run(`INSERT INTO posts (public_id, user_id, category, plate, area, spot, occurred_at, description, media_type,
       original_name, original_mime, original_sha256, original_size, exif_time, exif_lat, exif_lng, faces_blurred)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  user.id, b.category, plate, b.area, (b.spot || '').slice(0, 120) || null, b.occurred_at,
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  publicId, user.id, b.category, plate, b.area, (b.spot || '').slice(0, 120) || null, b.occurred_at,
   (b.description || '').slice(0, 1000) || null, mediaType, (original.originalname || '').slice(0, 200),
-  original.mimetype, sha256, original.size, exifTime, lat, lng, Math.max(0, parseInt(b.faces_blurred, 10) || 0));
+  mime, sha256, original.size, exifTime, lat, lng, Math.min(1000, Math.max(0, parseInt(b.faces_blurred, 10) || 0)));
   const id = Number(result.lastInsertRowid);
-  // Original is saved byte-for-byte (keeps EXIF timestamp/GPS as evidence).
-  fs.writeFileSync(path.join(DATA_DIR, 'originals', String(id)), original.buffer, { flag: 'wx' });
-  fs.writeFileSync(path.join(DATA_DIR, 'blurred', String(id)), blurred.buffer, { flag: 'wx' });
-  res.redirect(`/p/${id}`);
-});
+  // Original is kept byte-for-byte (keeps EXIF timestamp/GPS as evidence).
+  fs.copyFileSync(original.path, path.join(DATA_DIR, 'originals', String(id)), fs.constants.COPYFILE_EXCL);
+  fs.writeFileSync(path.join(DATA_DIR, 'blurred', String(id)), blurredBytes, { flag: 'wx' });
+  res.redirect(`/p/${publicId}`);
+}
 
 // ---------- viewing a post ----------
-const getPost = (id) => one('SELECT * FROM posts WHERE id = ?', Number(id) || 0);
+// Posts are looked up by their random public id only, never by the counting number.
+const getPost = (publicId) => (typeof publicId === 'string' && /^[A-Za-z0-9_-]{16}$/.test(publicId)
+  ? one('SELECT * FROM posts WHERE public_id = ?', publicId) : null);
 
 app.get('/p/:id', requireLogin, (req, res) => {
   const post = getPost(req.params.id);
@@ -231,17 +369,19 @@ app.get('/media/:id/blurred', requireLogin, (req, res) => {
   const post = getPost(req.params.id);
   if (!canView(req.user, post)) return notFound(req, res);
   res.set('Cache-Control', 'private, max-age=3600');
-  res.type('image/jpeg').sendFile(path.join(DATA_DIR, 'blurred', String(post.id)));
+  const file = path.join(DATA_DIR, 'blurred', String(post.id));
+  res.type(readHead(file, 1)[0] === 0x89 ? 'image/png' : 'image/jpeg').sendFile(file);
 });
 
 app.get('/media/:id/original', requireLogin, (req, res) => {
   const post = getPost(req.params.id);
   if (!post || !(post.user_id === req.user.id || isStaff(req.user))) return notFound(req, res);
   run('INSERT INTO access_log (post_id, user_id, action) VALUES (?, ?, ?)', post.id, req.user.id, 'download_original');
-  const ext = path.extname(post.original_name || '') || '';
+  const type = ALLOWED[post.original_mime] ? post.original_mime : 'application/octet-stream';
+  const ext = ALLOWED[type]?.ext || '';
   res.set('Cache-Control', 'no-store');
   res.set('X-Content-SHA256', post.original_sha256);
-  res.type(post.original_mime).download(path.join(DATA_DIR, 'originals', String(post.id)), `sighting-${post.id}${ext}`);
+  res.type(type).download(path.join(DATA_DIR, 'originals', String(post.id)), `sighting-${post.public_id}${ext}`);
 });
 
 app.post('/p/:id/delete', requireLogin, (req, res) => {
@@ -256,7 +396,7 @@ app.post('/p/:id/report', requireLogin, (req, res) => {
   const post = getPost(req.params.id);
   if (!canView(req.user, post) || post.user_id === req.user.id) return notFound(req, res);
   const reason = String(req.body.reason || '').slice(0, 100);
-  if (!reason) return res.redirect(`/p/${post.id}`);
+  if (!reason) return res.redirect(`/p/${post.public_id}`);
   if (limited('report:' + req.user.id, 10, 86400e3)) {
     return render(res, V.message({ user: req.user, title: 'Slow down', text: 'You have sent a lot of reports today. Please try again tomorrow.' }), 429);
   }
@@ -272,7 +412,7 @@ app.post('/p/:id/message', requireLogin, (req, res) => {
   const post = getPost(req.params.id);
   if (!post || post.status !== 'visible' || post.user_id === req.user.id) return notFound(req, res);
   const body = String(req.body.body || '').trim().slice(0, 2000);
-  if (!body) return res.redirect(`/p/${post.id}`);
+  if (!body) return res.redirect(`/p/${post.public_id}`);
   if (limited('msg:' + req.user.id, 30, 60 * 60e3)) return render(res, V.message({ user: req.user, title: 'Slow down', text: 'Too many messages this hour.' }), 429);
   run('INSERT OR IGNORE INTO conversations (post_id, seeker_id) VALUES (?, ?)', post.id, req.user.id);
   const convo = one('SELECT * FROM conversations WHERE post_id = ? AND seeker_id = ?', post.id, req.user.id);
@@ -281,7 +421,7 @@ app.post('/p/:id/message', requireLogin, (req, res) => {
 });
 
 const getConvo = (id, user) => {
-  const c = one('SELECT c.*, p.user_id AS owner_id FROM conversations c JOIN posts p ON p.id = c.post_id WHERE c.id = ?', Number(id) || 0);
+  const c = one('SELECT c.*, p.user_id AS owner_id, p.public_id AS post_public_id FROM conversations c JOIN posts p ON p.id = c.post_id WHERE c.id = ?', Number(id) || 0);
   return c && (c.seeker_id === user.id || c.owner_id === user.id) ? c : null;
 };
 
@@ -322,7 +462,7 @@ function requireAdmin(req, res, next) {
 }
 
 app.get('/admin', requireAdmin, (req, res) => {
-  const reports = all(`SELECT r.post_id, p.status, COUNT(*) AS n, GROUP_CONCAT(DISTINCT r.reason) AS reasons
+  const reports = all(`SELECT r.post_id, p.public_id, p.status, COUNT(*) AS n, GROUP_CONCAT(DISTINCT r.reason) AS reasons
     FROM reports r JOIN posts p ON p.id = r.post_id WHERE r.resolved = 0 GROUP BY r.post_id ORDER BY MIN(r.created_at)`);
   render(res, V.admin({ user: req.user, reports }));
 });
@@ -347,6 +487,7 @@ app.use(notFound);
 app.use((err, req, res, next) => { // eslint-disable-line no-unused-vars
   const tooBig = err && err.code === 'LIMIT_FILE_SIZE';
   if (!tooBig) console.error(err);
+  cleanupUploads(req);
   render(res, V.message({ user: req.user, title: tooBig ? 'File too big' : 'Something went wrong',
     text: tooBig ? 'Files can be up to 100 MB. Try a shorter video.' : 'Please try again.' }), tooBig ? 413 : 500);
 });
