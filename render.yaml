@@ -1,0 +1,14 @@
+# One-click hosting on Render (render.com). See README, "Put it online".
+services:
+  - type: web
+    name: kl-sightings
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ADMIN_PHONES
+        sync: false   # Render will ask you for this: your own phone number, e.g. 0123456789
